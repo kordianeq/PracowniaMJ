@@ -21,7 +21,6 @@ public class RobotArmPlayer : MonoBehaviour
     [SerializeField, Min(0.1f)] private float minimumIntervalSeconds = 5f;
     [SerializeField, Min(0.1f)] private float maximumIntervalSeconds = 12f;
     [SerializeField, Min(0.01f)] private float returnToRestDuration = 0.6f;
-    [SerializeField, Min(0.01f)] private float ikBlendDuration = 0.5f;
     [SerializeField] private Transform armStartBone;
     [SerializeField] private Transform armEndBone;
     [SerializeField] private Transform armRailRoot;
@@ -35,6 +34,7 @@ public class RobotArmPlayer : MonoBehaviour
     private bool originalIsKinematic;
     private bool originalUseGravity;
     private bool isMoving;
+    private bool isPositioningRail;
     private bool waitingForPlayerLanding;
     private bool hasPlannedMove;
     private bool hasGrabPermissionSnapshot;
@@ -53,7 +53,6 @@ public class RobotArmPlayer : MonoBehaviour
     private float firstArmLength;
     private float secondArmLength;
     private float restReturnProgress;
-    private float ikBlendProgress;
     private bool planarIkConfigured;
     private bool planarIkReady;
     private bool armPoseCaptured;
@@ -69,7 +68,10 @@ public class RobotArmPlayer : MonoBehaviour
 
         restWorldPosition = restPosition != null ? restPosition.position : handPivot.position;
         restWorldRotation = restPosition != null ? restPosition.rotation : handPivot.rotation;
+        Vector3 handOffset = restWorldPosition - handPivot.position;
         handPivot.SetPositionAndRotation(restWorldPosition, restWorldRotation);
+        if (ikTargetPivot != null && ikTargetPivot != handPivot)
+            ikTargetPivot.position += handOffset;
         ConfigurePlanarIk();
         if (planarIkConfigured)
             CaptureInitialArmPose();
@@ -111,11 +113,15 @@ public class RobotArmPlayer : MonoBehaviour
         UnlockPlayerGrabber();
         waitingForPlayerLanding = false;
         isMoving = false;
+        isPositioningRail = false;
         ClearPlannedMove();
         RestoreArmPoseImmediately();
 
         if (handPivot != null)
+        {
+            SetHandPivotPosition(restWorldPosition);
             handPivot.SetPositionAndRotation(restWorldPosition, restWorldRotation);
+        }
     }
 
     private void OnValidate()
@@ -123,7 +129,6 @@ public class RobotArmPlayer : MonoBehaviour
         minimumIntervalSeconds = Mathf.Max(0.1f, minimumIntervalSeconds);
         maximumIntervalSeconds = Mathf.Max(0.1f, maximumIntervalSeconds);
         returnToRestDuration = Mathf.Max(0.01f, returnToRestDuration);
-        ikBlendDuration = Mathf.Max(0.01f, ikBlendDuration);
         if (maximumIntervalSeconds < minimumIntervalSeconds)
         {
             float previousMinimum = minimumIntervalSeconds;
@@ -140,8 +145,10 @@ public class RobotArmPlayer : MonoBehaviour
         if (isMoving)
         {
             restReturnProgress = 0f;
-            ikBlendProgress = Mathf.Min(1f, ikBlendProgress + Time.deltaTime / ikBlendDuration);
-            SolvePlanarIk(Mathf.SmoothStep(0f, 1f, ikBlendProgress));
+            if (isPositioningRail)
+                return;
+
+            SolvePlanarIk();
         }
         else
         {
@@ -267,21 +274,13 @@ public class RobotArmPlayer : MonoBehaviour
         restReturnProgress = 1f;
     }
 
-    private void SolvePlanarIk(float ikWeight)
+    private void SolvePlanarIk()
     {
         armRailRoot.localRotation = initialRailLocalRotation;
-        Vector3 targetPosition = Vector3.Lerp(
-            armEndBone.position,
-            ikTargetPivot.position,
-            ikWeight);
-        float railOffset = Vector3.Dot(
-            targetPosition - armStartBone.position,
-            worldRailAxis);
-        armRailRoot.position += worldRailAxis * railOffset;
 
         Vector3 startPosition = armStartBone.position;
         Vector3 targetVector = Vector3.ProjectOnPlane(
-            targetPosition - startPosition,
+            ikTargetPivot.position - startPosition,
             worldRailAxis);
         float targetDistance = targetVector.magnitude;
         if (targetDistance < 0.0001f)
@@ -398,6 +397,9 @@ public class RobotArmPlayer : MonoBehaviour
             yield break;
         }
 
+        while (playerGrabber != null && playerGrabber.IsBusy)
+            yield return null;
+
         StartRandomMove();
     }
 
@@ -434,7 +436,7 @@ public class RobotArmPlayer : MonoBehaviour
 
         LockPlayerGrabber();
         isMoving = true;
-        ikBlendProgress = 0f;
+        isPositioningRail = false;
         plannedPiece = piece;
         plannedDestination = destination;
         hasPlannedMove = true;
@@ -494,6 +496,7 @@ public class RobotArmPlayer : MonoBehaviour
         body.useGravity = false;
         body.isKinematic = true;
 
+        yield return MoveRailTo(piece.transform.position);
         yield return MoveHandTo(piece.transform.position);
         if (piece == null || activePiece != piece)
         {
@@ -502,26 +505,71 @@ public class RobotArmPlayer : MonoBehaviour
         }
 
         piece.transform.SetParent(handPivot, true);
-        yield return MoveHandTo(board.GetTileCenterWorld(destination, hoverHeight));
+        Vector3 destinationPosition = board.GetTileCenterWorld(destination, hoverHeight);
+        yield return MoveRailTo(destinationPosition);
+        yield return MoveHandTo(destinationPosition);
 
         RestoreActivePiece();
+        yield return MoveRailTo(restWorldPosition);
         yield return MoveHandTo(restWorldPosition);
         handPivot.rotation = restWorldRotation;
         FinishMove();
     }
 
-    private IEnumerator MoveHandTo(Vector3 target)
+    private IEnumerator MoveRailTo(Vector3 targetPosition)
     {
-        while ((handPivot.position - target).sqrMagnitude > 0.0001f)
+        if (!planarIkReady)
+            yield break;
+
+        isPositioningRail = true;
+        Vector3 railTargetPosition = armRailRoot.position + worldRailAxis *
+            Vector3.Dot(targetPosition - armStartBone.position, worldRailAxis);
+        Vector3 railStartPosition = armRailRoot.position;
+        Vector3 handStartPosition = handPivot.position;
+        float railDistance = Vector3.Distance(railStartPosition, railTargetPosition);
+        float duration = railDistance * 1.5f / Mathf.Max(0.01f, handSpeed);
+        float elapsed = 0f;
+        while (elapsed < duration)
         {
-            handPivot.position = Vector3.MoveTowards(
-                handPivot.position,
-                target,
-                handSpeed * Time.deltaTime);
+            elapsed = Mathf.Min(elapsed + Time.deltaTime, duration);
+            float progress = Mathf.SmoothStep(0f, 1f, elapsed / duration);
+            armRailRoot.position = Vector3.Lerp(
+                railStartPosition,
+                railTargetPosition,
+                progress);
+            SetHandPivotPosition(
+                handStartPosition + (armRailRoot.position - railStartPosition));
             yield return null;
         }
 
-        handPivot.position = target;
+        armRailRoot.position = railTargetPosition;
+        SetHandPivotPosition(handStartPosition + (railTargetPosition - railStartPosition));
+        isPositioningRail = false;
+    }
+
+    private IEnumerator MoveHandTo(Vector3 target)
+    {
+        Vector3 startPosition = handPivot.position;
+        float distance = Vector3.Distance(startPosition, target);
+        float duration = distance * 1.5f / Mathf.Max(0.01f, handSpeed);
+        float elapsed = 0f;
+        while (elapsed < duration)
+        {
+            elapsed = Mathf.Min(elapsed + Time.deltaTime, duration);
+            float progress = Mathf.SmoothStep(0f, 1f, elapsed / duration);
+            SetHandPivotPosition(Vector3.Lerp(startPosition, target, progress));
+            yield return null;
+        }
+
+        SetHandPivotPosition(target);
+    }
+
+    private void SetHandPivotPosition(Vector3 position)
+    {
+        Vector3 handDelta = position - handPivot.position;
+        handPivot.position = position;
+        if (ikTargetPivot != null && ikTargetPivot != handPivot)
+            ikTargetPivot.position += handDelta;
     }
 
     private void OnDrawGizmos()
@@ -553,7 +601,7 @@ public class RobotArmPlayer : MonoBehaviour
     private void FinishMove()
     {
         isMoving = false;
-        ikBlendProgress = 0f;
+        isPositioningRail = false;
         ClearPlannedMove();
         UnlockPlayerGrabber();
     }

@@ -1939,7 +1939,6 @@ MonoBehaviour:
   minimumIntervalSeconds: 5
   maximumIntervalSeconds: 12
   returnToRestDuration: 0.6
-  ikBlendDuration: 0.5
   armStartBone: {fileID: 1264790056}
   armEndBone: {fileID: 1603757220}
   armRailRoot: {fileID: 1359305184}

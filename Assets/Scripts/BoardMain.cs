@@ -1,6 +1,8 @@
 using System;
+using System.Collections.Generic;
 using UnityEngine;
 using UnityEngine.InputSystem;
+using UnityEngine.Rendering;
 
 [RequireComponent(typeof(BoxCollider), typeof(Rigidbody))]
 public class BoardMain : MonoBehaviour
@@ -8,6 +10,10 @@ public class BoardMain : MonoBehaviour
     [SerializeField, Min(1)] private int columns = 8;
     [SerializeField, Min(1)] private int rows = 8;
     [SerializeField] private Camera dragCamera;
+    [SerializeField] private GameObject checkerboardTarget;
+    [SerializeField] private Color lightSquareColor = new Color(0.82f, 0.82f, 0.82f);
+    [SerializeField] private Color darkSquareColor = new Color(0.16f, 0.2f, 0.24f);
+    [SerializeField, Min(0f)] private float checkerboardSurfaceOffset = 0.005f;
     [SerializeField, Min(0.1f)] private float dragRayDistance = 200f;
     [SerializeField, Min(0f)] private float dragSpring = 25f;
     [SerializeField, Min(0f)] private float dragDamping = 8f;
@@ -20,6 +26,10 @@ public class BoardMain : MonoBehaviour
     private Vector3 localDragAnchor;
     private Vector3 dragTarget;
     private bool isDragging;
+    private GameObject checkerboardOverlay;
+    private Mesh checkerboardMesh;
+    private Material lightSquareMaterial;
+    private Material darkSquareMaterial;
 
     public int Columns => columns;
     public int Rows => rows;
@@ -31,6 +41,7 @@ public class BoardMain : MonoBehaviour
         boardBody.isKinematic = false;
         boardBody.useGravity = true;
         InitializeTiles();
+        GenerateCheckerboard();
 
         if (dragCamera == null)
             dragCamera = Camera.main;
@@ -86,6 +97,18 @@ public class BoardMain : MonoBehaviour
         isDragging = false;
     }
 
+    private void OnDestroy()
+    {
+        if (checkerboardOverlay != null)
+            Destroy(checkerboardOverlay);
+        if (checkerboardMesh != null)
+            Destroy(checkerboardMesh);
+        if (lightSquareMaterial != null)
+            Destroy(lightSquareMaterial);
+        if (darkSquareMaterial != null)
+            Destroy(darkSquareMaterial);
+    }
+
     private void OnValidate()
     {
         columns = Mathf.Max(1, columns);
@@ -94,6 +117,7 @@ public class BoardMain : MonoBehaviour
         dragSpring = Mathf.Max(0f, dragSpring);
         dragDamping = Mathf.Max(0f, dragDamping);
         maximumDragForce = Mathf.Max(0.1f, maximumDragForce);
+        checkerboardSurfaceOffset = Mathf.Max(0f, checkerboardSurfaceOffset);
     }
 
     public bool TryGetTile(Vector3 worldPosition, out Vector2Int tile)
@@ -277,6 +301,89 @@ public class BoardMain : MonoBehaviour
     private void InitializeTiles()
     {
         occupiedTiles = new Chess[columns, rows];
+    }
+
+    private void GenerateCheckerboard()
+    {
+        GameObject target = checkerboardTarget != null ? checkerboardTarget : gameObject;
+        BoxCollider surfaceCollider = target.GetComponent<BoxCollider>();
+        if (surfaceCollider == null || surfaceCollider.size.x <= 0f || surfaceCollider.size.z <= 0f)
+        {
+            Debug.LogError("The checkerboard target needs a BoxCollider with a non-zero X and Z size.", target);
+            return;
+        }
+
+        Shader shader = Shader.Find("Universal Render Pipeline/Unlit");
+        if (shader == null)
+        {
+            Debug.LogError("Could not find the Universal Render Pipeline/Unlit shader for the checkerboard.", this);
+            return;
+        }
+
+        checkerboardOverlay = new GameObject("Checkerboard Overlay");
+        checkerboardOverlay.transform.SetParent(target.transform, false);
+        checkerboardOverlay.layer = target.layer;
+
+        MeshFilter meshFilter = checkerboardOverlay.AddComponent<MeshFilter>();
+        MeshRenderer meshRenderer = checkerboardOverlay.AddComponent<MeshRenderer>();
+        checkerboardMesh = new Mesh { name = "Checkerboard Mesh" };
+        if ((long)columns * rows * 4 > 65535)
+            checkerboardMesh.indexFormat = IndexFormat.UInt32;
+
+        int tileCount = columns * rows;
+        Vector3[] vertices = new Vector3[tileCount * 4];
+        List<int> lightTriangles = new List<int>();
+        List<int> darkTriangles = new List<int>();
+        Vector3 boundsMin = surfaceCollider.center - surfaceCollider.size * 0.5f;
+        float tileWidth = surfaceCollider.size.x / columns;
+        float tileDepth = surfaceCollider.size.z / rows;
+        float top = surfaceCollider.center.y + surfaceCollider.size.y * 0.5f + checkerboardSurfaceOffset;
+
+        for (int column = 0; column < columns; column++)
+        {
+            for (int row = 0; row < rows; row++)
+            {
+                int vertex = (column * rows + row) * 4;
+                float xMin = boundsMin.x + column * tileWidth;
+                float xMax = xMin + tileWidth;
+                float zMin = boundsMin.z + row * tileDepth;
+                float zMax = zMin + tileDepth;
+                vertices[vertex] = new Vector3(xMin, top, zMin);
+                vertices[vertex + 1] = new Vector3(xMin, top, zMax);
+                vertices[vertex + 2] = new Vector3(xMax, top, zMax);
+                vertices[vertex + 3] = new Vector3(xMax, top, zMin);
+
+                List<int> triangles = (column + row) % 2 == 0 ? lightTriangles : darkTriangles;
+                triangles.Add(vertex);
+                triangles.Add(vertex + 1);
+                triangles.Add(vertex + 2);
+                triangles.Add(vertex);
+                triangles.Add(vertex + 2);
+                triangles.Add(vertex + 3);
+            }
+        }
+
+        checkerboardMesh.vertices = vertices;
+        checkerboardMesh.subMeshCount = 2;
+        checkerboardMesh.SetTriangles(lightTriangles, 0);
+        checkerboardMesh.SetTriangles(darkTriangles, 1);
+        checkerboardMesh.RecalculateNormals();
+        checkerboardMesh.RecalculateBounds();
+        meshFilter.sharedMesh = checkerboardMesh;
+
+        lightSquareMaterial = new Material(shader)
+        {
+            name = "Checkerboard Light"
+        };
+        lightSquareMaterial.color = lightSquareColor;
+        darkSquareMaterial = new Material(shader)
+        {
+            name = "Checkerboard Dark"
+        };
+        darkSquareMaterial.color = darkSquareColor;
+        meshRenderer.sharedMaterials = new[] { lightSquareMaterial, darkSquareMaterial };
+        meshRenderer.shadowCastingMode = ShadowCastingMode.Off;
+        meshRenderer.receiveShadows = false;
     }
 
     private Chess GetPieceAtForGizmo(int column, int row)

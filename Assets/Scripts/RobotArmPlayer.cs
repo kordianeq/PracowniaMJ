@@ -505,6 +505,10 @@ public class RobotArmPlayer : MonoBehaviour
         }
 
         piece.transform.SetParent(handPivot, true);
+        Vector3 hoverPosition = handPivot.position +
+                                board.transform.up.normalized * hoverHeight;
+        yield return MoveHandTo(hoverPosition);
+
         Vector3 destinationPosition = board.GetTileCenterWorld(destination, hoverHeight);
         yield return MoveRailTo(destinationPosition);
         yield return MoveHandTo(destinationPosition);
